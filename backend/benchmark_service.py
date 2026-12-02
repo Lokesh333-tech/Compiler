@@ -41,31 +41,51 @@ def _set_sandbox_limits() -> None:
     resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
 
 
-def _compile_and_measure(source: str, label: str, opt_flag: str = "-O0", runs: int = 3) -> Dict[str, Any]:
+def _compile_and_measure(
+    source: str,
+    label: str,
+    opt_flag: str = "-O0",
+    runs: int = 3,
+    language: str = "c",
+) -> Dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="optiforge_") as tmpdir:
-        src_path = os.path.join(tmpdir, f"{label}.c")
-        bin_path = os.path.join(tmpdir, f"{label}_bin")
-        with open(src_path, "w", encoding="utf-8") as f:
-            f.write(source)
+        binary_size_bytes = 0
+        comp_time_ms = 0.0
+        cmd: List[str]
 
-        comp_start = time.perf_counter_ns()
-        comp_proc = subprocess.run(
-            ["gcc", opt_flag, "-Wall", src_path, "-o", bin_path, "-lm"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            env={"PATH": "/usr/bin:/bin"},
-        )
-        comp_time_ms = (time.perf_counter_ns() - comp_start) / 1_000_000.0
+        if language == "python":
+            src_path = os.path.join(tmpdir, f"{label}.py")
+            with open(src_path, "w", encoding="utf-8") as f:
+                f.write(source)
+            binary_size_bytes = os.path.getsize(src_path)
+            cmd = ["python3", "-I", src_path]
+        else:
+            compiler_bin = "g++" if language == "cpp" else "gcc"
+            ext = "cpp" if language == "cpp" else "c"
+            src_path = os.path.join(tmpdir, f"{label}.{ext}")
+            bin_path = os.path.join(tmpdir, f"{label}_bin")
+            with open(src_path, "w", encoding="utf-8") as f:
+                f.write(source)
 
-        if comp_proc.returncode != 0:
-            return {
-                "success": False,
-                "error": comp_proc.stderr.strip() or "gcc compilation failed",
-                "compile_time_ms": round(comp_time_ms, 3),
-            }
+            comp_start = time.perf_counter_ns()
+            comp_proc = subprocess.run(
+                [compiler_bin, opt_flag, "-Wall", src_path, "-o", bin_path, "-lm"],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                env={"PATH": "/usr/bin:/bin"},
+            )
+            comp_time_ms = (time.perf_counter_ns() - comp_start) / 1_000_000.0
 
-        binary_size_bytes = os.path.getsize(bin_path)
+            if comp_proc.returncode != 0:
+                return {
+                    "success": False,
+                    "error": comp_proc.stderr.strip() or f"{compiler_bin} compilation failed",
+                    "compile_time_ms": round(comp_time_ms, 3),
+                }
+
+            binary_size_bytes = os.path.getsize(bin_path)
+            cmd = [bin_path]
 
         wall_times_ms: List[float] = []
         user_times_ms: List[float] = []
@@ -79,7 +99,7 @@ def _compile_and_measure(source: str, label: str, opt_flag: str = "-O0", runs: i
         for _ in range(max(1, min(runs, 10))):
             t0 = time.perf_counter_ns()
             proc = subprocess.Popen(
-                [bin_path],
+                cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 cwd=tmpdir,
@@ -130,7 +150,7 @@ def _compile_and_measure(source: str, label: str, opt_flag: str = "-O0", runs: i
         return {
             "success": True,
             "runs": len(wall_times_ms),
-            "compiler_flag": opt_flag,
+            "compiler_flag": "CPython 3 (-I)" if language == "python" else f"{'g++' if language == 'cpp' else 'gcc'} {opt_flag}",
             "compile_time_ms": round(comp_time_ms, 3),
             "binary_size_bytes": binary_size_bytes,
             "execution_time_ms": round(avg_wall, 4),
@@ -152,17 +172,22 @@ def run_benchmark(
     optimized_code: str,
     runs: int = 5,
     compiler_flag: str = "-O0",
+    language: str = "c",
 ) -> Dict[str, Any]:
-    safety_orig = validate_code_safety(original_code)
-    safety_opt = validate_code_safety(optimized_code)
-    if safety_orig or safety_opt:
-        return {
-            "success": False,
-            "error": "Sandbox security validation rejected the program.",
-            "security_violations": safety_orig + safety_opt,
-        }
+    if language == "java":
+        return {"success": False, "_delegate_vm": True, "error": "Delegate Java benchmark to AST-VM"}
 
-    orig_metrics = _compile_and_measure(original_code, "original", compiler_flag, runs)
+    if language in ("c", "cpp"):
+        safety_orig = validate_code_safety(original_code)
+        safety_opt = validate_code_safety(optimized_code)
+        if safety_orig or safety_opt:
+            return {
+                "success": False,
+                "error": "Sandbox security validation rejected the program.",
+                "security_violations": safety_orig + safety_opt,
+            }
+
+    orig_metrics = _compile_and_measure(original_code, "original", compiler_flag, runs, language)
     if not orig_metrics["success"]:
         return {
             "success": False,
@@ -170,7 +195,7 @@ def run_benchmark(
             "original": orig_metrics,
         }
 
-    opt_metrics = _compile_and_measure(optimized_code, "optimized", compiler_flag, runs)
+    opt_metrics = _compile_and_measure(optimized_code, "optimized", compiler_flag, runs, language)
     if not opt_metrics["success"]:
         return {
             "success": False,
@@ -196,11 +221,12 @@ def run_benchmark(
         "page_faults_diff": round(opt_metrics["minor_page_faults"] - orig_metrics["minor_page_faults"], 1),
     }
 
+    comp_label = "CPython 3 (-I)" if language == "python" else f"{'g++' if language == 'cpp' else 'gcc'} {compiler_flag}"
     return {
         "success": True,
         "scope": "process_benchmark",
         "sandbox": {
-            "compiler": f"gcc {compiler_flag}",
+            "compiler": comp_label,
             "cpu_limit_seconds": 2,
             "memory_limit_mb": 128,
             "runs_averaged": runs,

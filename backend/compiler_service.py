@@ -39,6 +39,14 @@ def compile_pipeline(source_code: str, language: str = "c") -> Dict[str, Any]:
             "output": "Compilation aborted: empty source input.",
         }
 
+    if language == "python":
+        from python_frontend import compile_python_pipeline
+        return compile_python_pipeline(source_code)
+
+    if language in ("cpp", "java"):
+        from multi_lang import compile_cpp_or_java_pipeline
+        return compile_cpp_or_java_pipeline(source_code, language)
+
     lex_res = tokenize(source_code, language)
     if lex_res["errors"]:
         return {
@@ -68,6 +76,8 @@ def compile_pipeline(source_code: str, language: str = "c") -> Dict[str, Any]:
 
     sem_res = analyze_semantics(parse_res["ast"])
     ir_res = generate_ir(parse_res["ast"])
+    from multi_lang import generate_assembly
+    asm_text = generate_assembly(source_code, ir_res, language)
 
     has_errors = len(sem_res["errors"]) > 0
     diag_lines = [
@@ -87,6 +97,7 @@ def compile_pipeline(source_code: str, language: str = "c") -> Dict[str, Any]:
         "ast_stats": parse_res["stats"],
         "symbols": sem_res["symbols"],
         "ir": ir_res,
+        "assembly": asm_text,
         "output": "\n".join(diag_lines),
     }
 
@@ -99,6 +110,23 @@ def handle_action(action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         code = payload.get("code", "")
         lang = payload.get("language", "c")
         return compile_pipeline(code, lang)
+
+    if action == "run":
+        from multi_lang import run_program_sandboxed
+        code = payload.get("code", "")
+        lang = payload.get("language", "c")
+        stdin_text = payload.get("stdin", "")
+        compiler_flag = payload.get("compiler_flag", "-O0")
+        return run_program_sandboxed(code, lang, stdin_text, compiler_flag)
+
+    if action == "assembly":
+        from multi_lang import generate_assembly
+        code = payload.get("code", "")
+        lang = payload.get("language", "c")
+        compiler_flag = payload.get("compiler_flag", "-O0")
+        comp = compile_pipeline(code, lang)
+        asm_text = generate_assembly(code, comp.get("ir"), lang, compiler_flag)
+        return {"success": True, "assembly": asm_text, "language": lang}
 
     if action == "recommend":
         code = payload.get("code", "")
@@ -121,7 +149,15 @@ def handle_action(action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         if not comp["success"]:
             return {"success": False, "error": "Source code contains compilation errors.", "compile": comp}
 
-        opt = optimize_program(code, comp["ast"], comp["ir"], passes)
+        if lang == "python":
+            from python_frontend import optimize_python_program
+            opt = optimize_python_program(code, passes)
+        else:
+            opt = optimize_program(code, comp["ast"], comp["ir"], passes)
+
+        from multi_lang import generate_assembly
+        opt["original_assembly"] = comp.get("assembly") or generate_assembly(code, comp["ir"], lang)
+        opt["optimized_assembly"] = generate_assembly(opt["optimized_code"], opt["optimized_ir"], lang)
         rec = generate_recommendations(comp["ast"], comp["symbols"], comp["ir"])
 
         history_id = None
@@ -152,6 +188,7 @@ def handle_action(action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     if action == "benchmark":
         orig_code = payload.get("original_code", "")
         opt_code = payload.get("optimized_code", "")
+        lang = payload.get("language", "c")
         runs = int(payload.get("runs", 5))
         compiler_flag = payload.get("compiler_flag", "-O0")
         program_name = payload.get("program_name", "benchmark.c")
@@ -162,12 +199,12 @@ def handle_action(action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         save_flag = payload.get("save", True)
         is_demo = bool(payload.get("is_demo", False))
 
-        bench = run_benchmark(orig_code, opt_code, runs=runs, compiler_flag=compiler_flag)
+        bench = run_benchmark(orig_code, opt_code, runs=runs, compiler_flag=compiler_flag, language=lang)
         history_id = None
         if bench.get("success") and save_flag:
             history_id = save_history_record(
                 program_name=program_name,
-                language="c",
+                language=lang,
                 original_code=orig_code,
                 optimized_code=opt_code,
                 applied_passes=applied_passes,

@@ -9,12 +9,13 @@ C_KEYWORDS = {
     "double", "else", "enum", "extern", "float", "for", "goto", "if",
     "inline", "int", "long", "register", "restrict", "return", "short",
     "signed", "sizeof", "static", "struct", "switch", "typedef", "union",
-    "unsigned", "void", "volatile", "while"
+    "unsigned", "void", "volatile", "while", "bool", "_Bool", "size_t"
 }
 
 MULTI_CHAR_OPS = (
+    "<<=", ">>=", "...",
     "++", "--", "==", "!=", "<=", ">=", "&&", "||",
-    "+=", "-=", "*=", "/=", "%=", "<<", ">>", "->"
+    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "->"
 )
 
 SINGLE_CHAR_OPS = set("+-*/%=<>!&|^~?:")
@@ -115,17 +116,28 @@ def tokenize(source: str, language: str = "c") -> Dict[str, Any]:
             i = end + 2
             continue
 
-        # Preprocessor directive
+        # Preprocessor directive (supports trailing backslash line continuations)
         if ch == "#":
-            start_col = col
-            end = source.find("\n", i)
-            if end == -1:
-                end = n
-            text = source[i:end].strip()
-            tokens.append(Token(tid, "PREPROCESSOR", text, line, start_col))
+            start_line, start_col = line, col
+            j = i
+            while j < n:
+                end = source.find("\n", j)
+                if end == -1:
+                    end = n
+                    j = n
+                    break
+                segment = source[j:end].rstrip("\r")
+                line += 1
+                col = 1
+                j = end + 1
+                if not segment.endswith("\\"):
+                    break
+            text = source[i:j].replace("\\\r\n", " ").replace("\\\n", " ").strip()
+            tokens.append(Token(tid, "PREPROCESSOR", text, start_line, start_col))
             tid += 1
-            col += end - i
-            i = end
+            if j == n and (not source.endswith("\n")):
+                col += j - i
+            i = j
             continue
 
         # String literal
@@ -200,12 +212,16 @@ def tokenize(source: str, language: str = "c") -> Dict[str, Any]:
             i = j
             continue
 
-        # Number literal (int or float)
-        if ch.isdigit():
+        # Number literal (int or float, including leading-dot float, 0x hex, 0b binary)
+        if ch.isdigit() or (ch == "." and i + 1 < n and source[i + 1].isdigit()):
             start_col = col
-            m = re.match(r"0[xX][0-9a-fA-F]+|\d+(\.\d+)?([eE][+-]?\d+)?[fFlLuU]*", source[i:])
+            m = re.match(
+                r"0[xX][0-9a-fA-F]+[uUlL]*|0[bB][01]+[uUlL]*|\.\d+([eE][+-]?\d+)?[fFlL]*|\d+(\.\d*)?([eE][+-]?\d+)?[fFlLuU]*",
+                source[i:]
+            )
             val = m.group(0) if m else ch
-            tok_type = "FLOAT_LITERAL" if ("." in val or "e" in val.lower()) and not val.lower().startswith("0x") else "INT_LITERAL"
+            is_hex_or_bin = val.lower().startswith("0x") or val.lower().startswith("0b")
+            tok_type = "FLOAT_LITERAL" if (not is_hex_or_bin and ("." in val or "e" in val.lower())) else "INT_LITERAL"
             tokens.append(Token(tid, tok_type, val, line, start_col))
             tid += 1
             i += len(val)

@@ -34,9 +34,9 @@ def ast_stats(ast: Dict[str, Any]) -> Dict[str, int]:
                 counts["functions"] += 1
             elif nt == "VarDecl":
                 counts["variables"] += 1
-            elif nt in ("ForStmt", "WhileStmt"):
+            elif nt in ("ForStmt", "WhileStmt", "DoWhileStmt"):
                 counts["loops"] += 1
-            elif nt == "IfStmt":
+            elif nt in ("IfStmt", "SwitchStmt"):
                 counts["conditionals"] += 1
             elif nt == "BinaryExpr":
                 counts["binary_ops"] += 1
@@ -68,16 +68,46 @@ def ast_to_c(node: Dict[str, Any], indent: int = 0) -> str:
         if node.get("includes"):
             parts.append("")
         for decl in node.get("declarations", []):
-            parts.append(ast_to_c(decl, 0))
-            parts.append("")
+            rendered = ast_to_c(decl, 0)
+            if rendered:
+                parts.append(rendered)
+                parts.append("")
         return "\n".join(parts).strip() + "\n"
+
+    if nt == "FunctionProto":
+        params = ", ".join(
+            f"{p['varType']}{' ' + p['name'] if p.get('name') else ''}{p.get('arraySuffix', '')}"
+            for p in node.get("params", [])
+        )
+        return f"{node['returnType']} {node['name']}({params});"
 
     if nt == "FunctionDecl":
         params = ", ".join(
-            f"{p['varType']} {p['name']}" for p in node.get("params", [])
+            f"{p['varType']} {p['name']}{p.get('arraySuffix', '')}" for p in node.get("params", [])
         )
         body = ast_to_c(node["body"], indent)
         return f"{node['returnType']} {node['name']}({params}) {body}"
+
+    if nt == "StructDecl":
+        kw = node.get("kind", "struct")
+        if node.get("fields") is not None:
+            fields_str = "\n".join(ast_to_c(f, indent + 1) for f in node["fields"])
+            name_part = f" {node['name']}" if node.get("name") else ""
+            return f"{pad}{kw}{name_part} {{\n{fields_str}\n{pad}}};"
+        return f"{pad}{kw} {node.get('name', '')};"
+
+    if nt == "EnumDecl":
+        name_part = f" {node['name']}" if node.get("name") else ""
+        entries = []
+        for c in node.get("constants", []):
+            if c.get("value") is not None:
+                entries.append(f"{c['name']} = {expr_to_c(c['value'])}")
+            else:
+                entries.append(c["name"])
+        return f"{pad}enum{name_part} {{ {', '.join(entries)} }};"
+
+    if nt == "TypedefDecl":
+        return f"{pad}{node.get('raw', '')};"
 
     if nt == "Block":
         lines = ["{"]
@@ -121,24 +151,65 @@ def ast_to_c(node: Dict[str, Any], indent: int = 0) -> str:
         body = ast_to_c(node["body"], indent)
         return f"{pad}while ({cond}) {body}"
 
+    if nt == "DoWhileStmt":
+        cond = expr_to_c(node["condition"])
+        body = ast_to_c(node["body"], indent)
+        return f"{pad}do {body} while ({cond});"
+
     if nt == "ForStmt":
         init_s = ""
-        if node.get("init"):
-            init_rendered = ast_to_c(node["init"], 0).strip()
-            init_s = init_rendered[:-1] if init_rendered.endswith(";") else init_rendered
+        init_node = node.get("init")
+        if init_node:
+            if init_node.get("nodeType") == "Block":
+                stmts = init_node.get("statements", [])
+                if stmts and all(s.get("nodeType") == "VarDecl" for s in stmts):
+                    first_type = stmts[0]["varType"]
+                    parts = []
+                    for s in stmts:
+                        arr = f"[{s['arraySize']}]" if s.get("arraySize") is not None else ""
+                        if s.get("init") is not None:
+                            parts.append(f"{s['name']}{arr} = {expr_to_c(s['init'])}")
+                        else:
+                            parts.append(f"{s['name']}{arr}")
+                    init_s = f"{first_type} {', '.join(parts)}"
+                else:
+                    parts = [ast_to_c(s, 0).strip().rstrip(";") for s in stmts]
+                    init_s = ", ".join(p for p in parts if p)
+            else:
+                init_rendered = ast_to_c(init_node, 0).strip()
+                init_s = init_rendered[:-1] if init_rendered.endswith(";") else init_rendered
         cond_s = expr_to_c(node["condition"]) if node.get("condition") else ""
         upd_s = expr_to_c(node["update"]) if node.get("update") else ""
         body = ast_to_c(node["body"], indent)
         return f"{pad}for ({init_s}; {cond_s}; {upd_s}) {body}"
 
+    if nt == "SwitchStmt":
+        cond = expr_to_c(node["condition"])
+        cases = "\n".join(ast_to_c(c, indent + 1) for c in node.get("cases", []))
+        return f"{pad}switch ({cond}) {{\n{cases}\n{pad}}}"
+
+    if nt == "CaseStmt":
+        header = f"{pad}case {expr_to_c(node['value'])}:" if node.get("value") is not None else f"{pad}default:"
+        stmts = "\n".join(ast_to_c(s, indent + 1) for s in node.get("statements", []))
+        return f"{header}\n{stmts}" if stmts else header
+
     if nt == "ExprStmt":
         return f"{pad}{expr_to_c(node['expression'])};"
+
+    if nt == "EmptyStmt":
+        return f"{pad};"
 
     if nt == "BreakStmt":
         return f"{pad}break;"
 
     if nt == "ContinueStmt":
         return f"{pad}continue;"
+
+    if nt == "GotoStmt":
+        return f"{pad}goto {node['label']};"
+
+    if nt == "LabelStmt":
+        return f"{pad}{node['label']}:"
 
     return ""
 
@@ -152,19 +223,19 @@ def expr_to_c(node: Optional[Dict[str, Any]]) -> str:
     if nt == "Identifier":
         return str(node["name"])
     if nt == "ArrayAccess":
-        return f"{node['name']}[{expr_to_c(node['index'])}]"
+        target = expr_to_c(node["target"]) if node.get("target") else str(node.get("name", ""))
+        return f"{target}[{expr_to_c(node['index'])}]"
+    if nt == "MemberAccess":
+        return f"{expr_to_c(node['object'])}{node['operator']}{node['member']}"
     if nt == "BinaryExpr":
         left = expr_to_c(node["left"])
         right = expr_to_c(node["right"])
         op = node["operator"]
-        # Preserve parens for clarity when nested
         if node["left"].get("nodeType") == "BinaryExpr":
-            left_op = node["left"].get("operator")
-            if _prec(left_op) < _prec(op):
+            if _prec(node["left"].get("operator")) < _prec(op):
                 left = f"({left})"
         if node["right"].get("nodeType") == "BinaryExpr":
-            right_op = node["right"].get("operator")
-            if _prec(right_op) <= _prec(op):
+            if _prec(node["right"].get("operator")) <= _prec(op):
                 right = f"({right})"
         return f"{left} {op} {right}"
     if nt == "UnaryExpr":
@@ -173,6 +244,16 @@ def expr_to_c(node: Optional[Dict[str, Any]]) -> str:
         if node.get("prefix", True):
             return f"{op}{operand}"
         return f"{operand}{op}"
+    if nt == "TernaryExpr":
+        return f"{expr_to_c(node['condition'])} ? {expr_to_c(node['thenExpr'])} : {expr_to_c(node['elseExpr'])}"
+    if nt == "CastExpr":
+        return f"({node['targetType']}){expr_to_c(node['operand'])}"
+    if nt == "SizeofExpr":
+        if node.get("targetType"):
+            return f"sizeof({node['targetType']})"
+        return f"sizeof({expr_to_c(node.get('operand'))})"
+    if nt == "CommaExpr":
+        return ", ".join(expr_to_c(e) for e in node.get("expressions", []))
     if nt == "AssignExpr":
         return f"{expr_to_c(node['target'])} {node.get('operator', '=')} {expr_to_c(node['value'])}"
     if nt == "CallExpr":
@@ -185,16 +266,24 @@ def expr_to_c(node: Optional[Dict[str, Any]]) -> str:
 
 
 def _prec(op: Optional[str]) -> int:
-    if op in ("||",):
+    if op == "||":
         return 1
-    if op in ("&&",):
+    if op == "&&":
         return 2
-    if op in ("==", "!="):
+    if op == "|":
         return 3
-    if op in ("<", "<=", ">", ">="):
+    if op == "^":
         return 4
-    if op in ("+", "-"):
+    if op == "&":
         return 5
-    if op in ("*", "/", "%"):
+    if op in ("==", "!="):
         return 6
-    return 10
+    if op in ("<", "<=", ">", ">="):
+        return 7
+    if op in ("<<", ">>"):
+        return 8
+    if op in ("+", "-"):
+        return 9
+    if op in ("*", "/", "%"):
+        return 10
+    return 12

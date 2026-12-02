@@ -140,10 +140,22 @@ export default function App() {
     }, 4500);
   }, []);
 
+  const parseJsonSafe = async <T,>(res: Response): Promise<T> => {
+    const text = await res.text();
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      const preview = text.replace(/\s+/g, " ").trim().slice(0, 100);
+      throw new Error(
+        `Server returned non-JSON response (HTTP ${res.status}): ${preview || "empty body"}`
+      );
+    }
+  };
+
   // Load initial sample catalog
   useEffect(() => {
     fetch("/api/samples")
-      .then((r) => r.json())
+      .then((r) => parseJsonSafe<{ samples?: SampleProgram[]; languages?: LanguageOption[] }>(r))
       .then((data) => {
         if (Array.isArray(data.samples)) setSamples(data.samples);
         if (Array.isArray(data.languages)) setLanguages(data.languages);
@@ -155,7 +167,7 @@ export default function App() {
     try {
       const res = await fetch("/api/monitor");
       if (!res.ok) return;
-      const snap = (await res.json()) as SystemSnapshot;
+      const snap = await parseJsonSafe<SystemSnapshot>(res);
       setSystemSnapshot(snap);
       const label = new Date().toLocaleTimeString([], {
         hour12: false,
@@ -182,7 +194,7 @@ export default function App() {
     setOverviewLoading(true);
     try {
       const res = await fetch(`/api/overview?include_demo=${settings.includeDemoData}`);
-      const data = await res.json();
+      const data = await parseJsonSafe<{ overview?: OverviewSummary; system?: SystemSnapshot }>(res);
       if (data.overview) setOverview(data.overview);
       if (data.system) setSystemSnapshot(data.system);
     } catch {
@@ -196,7 +208,7 @@ export default function App() {
     setHistoryLoading(true);
     try {
       const res = await fetch(`/api/history?include_demo=${settings.includeDemoData}`);
-      const data = await res.json();
+      const data = await parseJsonSafe<{ items?: HistoryRecord[] }>(res);
       if (Array.isArray(data.items)) setHistoryItems(data.items);
     } catch {
       // handled gracefully
@@ -227,7 +239,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code, language }),
       });
-      const data = (await res.json()) as CompileResult;
+      const data = await parseJsonSafe<CompileResult>(res);
       setCompileResult(data);
       if (data.success) {
         showToast("success", `Compiled ${programName}: ${data.tokens.length} tokens, ${data.ir?.instruction_count ?? 0} IR ops.`);
@@ -251,7 +263,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code, language }),
       });
-      const data = (await res.json()) as RecommendResult;
+      const data = await parseJsonSafe<RecommendResult>(res);
       if (!data.success) {
         showToast("error", data.error || "Unable to analyze recommendations.");
         return;
@@ -283,7 +295,7 @@ export default function App() {
           save: true,
         }),
       });
-      const data = (await res.json()) as OptimizeResponse;
+      const data = await parseJsonSafe<OptimizeResponse>(res);
       if (!data.success) {
         if (data.compile) setCompileResult(data.compile);
         showToast("error", data.error || "Optimization failed due to compile errors.");
@@ -346,7 +358,7 @@ export default function App() {
         }),
       });
 
-      const data = (await res.json()) as BenchmarkResult;
+      const data = await parseJsonSafe<BenchmarkResult>(res);
       setBenchmark(data);
       if (data.success) {
         if (data.history_id) setActiveHistoryId(data.history_id);
@@ -367,9 +379,9 @@ export default function App() {
   const handleLoadDemo = async () => {
     try {
       const res = await fetch("/api/demo/load", { method: "POST" });
-      const data = await res.json();
+      const data = await parseJsonSafe<{ loaded?: number }>(res);
       showToast("success", `Loaded ${data.loaded ?? 0} demonstration benchmark session(s).`);
-      setSettingsMsg("Demonstration sessions populated with real gcc benchmark telemetry.");
+      setSettingsMsg("Demonstration sessions populated with real benchmark telemetry.");
       fetchOverview();
       fetchHistory();
     } catch {
@@ -380,7 +392,7 @@ export default function App() {
   const handleClearUserHistory = async () => {
     try {
       const res = await fetch("/api/history/clear", { method: "POST" });
-      const data = await res.json();
+      const data = await parseJsonSafe<{ cleared?: number }>(res);
       setSettingsMsg(`Cleared ${data.cleared ?? 0} user history record(s).`);
       fetchOverview();
       fetchHistory();
@@ -402,7 +414,7 @@ export default function App() {
   const handleDownloadPDF = async (id: number) => {
     try {
       const res = await fetch(`/api/reports/${id}?format=json`);
-      const data = (await res.json()) as { report?: ReportPayload; error?: string };
+      const data = await parseJsonSafe<{ report?: ReportPayload; error?: string }>(res);
       if (!data.report) {
         showToast("error", data.error || "Report not found.");
         return;
@@ -453,7 +465,7 @@ export default function App() {
           save: false,
         }),
       });
-      const data = (await res.json()) as OptimizeResponse;
+      const data = await parseJsonSafe<OptimizeResponse>(res);
       if (data.success) {
         setCompileResult(data.compile);
         setOptimization(data.optimization);

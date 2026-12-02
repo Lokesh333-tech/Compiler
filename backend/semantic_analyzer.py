@@ -2,8 +2,36 @@
 
 from typing import Any, Dict, List, Optional
 
+BUILTIN_FUNCTIONS = {
+    "printf", "scanf", "fprintf", "fscanf", "sprintf", "snprintf", "sscanf",
+    "vprintf", "vfprintf", "vsprintf", "vsnprintf",
+    "puts", "gets", "fgets", "fputs", "putchar", "getchar", "fputc", "fgetc", "ungetc",
+    "fopen", "freopen", "fclose", "fflush", "fread", "fwrite", "fseek", "ftell",
+    "rewind", "feof", "ferror", "clearerr", "perror", "remove", "rename",
+    "malloc", "calloc", "realloc", "free", "exit", "abort", "atexit", "system", "getenv",
+    "strlen", "strcpy", "strncpy", "strcat", "strncat", "strcmp", "strncmp",
+    "strchr", "strrchr", "strstr", "strtok", "strdup", "strerror", "strspn", "strcspn",
+    "memcpy", "memmove", "memset", "memcmp", "memchr",
+    "abs", "labs", "llabs", "fabs", "fabsf", "sqrt", "sqrtf", "cbrt", "pow", "powf",
+    "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh",
+    "log", "log2", "log10", "log1p", "exp", "exp2", "floor", "floorf", "ceil", "ceilf",
+    "round", "roundf", "trunc", "fmod", "fmax", "fmin", "hypot", "isnan", "isinf",
+    "atoi", "atof", "atol", "atoll", "strtol", "strtoul", "strtoll", "strtoull", "strtof", "strtod",
+    "rand", "srand", "time", "difftime", "mktime", "clock",
+    "qsort", "bsearch", "assert",
+    "isdigit", "isalpha", "isalnum", "isspace", "islower", "isupper", "isprint", "ispunct", "isxdigit", "iscntrl",
+    "tolower", "toupper",
+}
 
-BUILTIN_FUNCTIONS = {"printf", "scanf", "puts", "malloc", "free", "abs", "sqrt", "pow", "clock"}
+BUILTIN_CONSTANTS = {
+    "NULL", "nullptr", "EOF", "true", "false", "stdin", "stdout", "stderr", "errno",
+    "INT_MAX", "INT_MIN", "UINT_MAX", "LONG_MAX", "LONG_MIN", "ULONG_MAX", "LLONG_MAX", "LLONG_MIN", "ULLONG_MAX",
+    "INT8_MAX", "INT8_MIN", "INT16_MAX", "INT16_MIN", "INT32_MAX", "INT32_MIN", "INT64_MAX", "INT64_MIN",
+    "UINT8_MAX", "UINT16_MAX", "UINT32_MAX", "UINT64_MAX", "CHAR_BIT", "SHRT_MAX", "SHRT_MIN",
+    "FLT_MAX", "FLT_MIN", "DBL_MAX", "DBL_MIN", "M_PI", "M_E", "M_SQRT2",
+    "EXIT_SUCCESS", "EXIT_FAILURE", "SIZE_MAX", "RAND_MAX", "CLOCKS_PER_SEC",
+    "SEEK_SET", "SEEK_CUR", "SEEK_END", "BUFSIZ",
+}
 
 
 def analyze_semantics(ast: Dict[str, Any]) -> Dict[str, Any]:
@@ -11,6 +39,7 @@ def analyze_semantics(ast: Dict[str, Any]) -> Dict[str, Any]:
     diagnostics: List[Dict[str, Any]] = []
     scope_stack: List[Dict[str, Dict[str, Any]]] = [{}]
     scope_names: List[str] = ["global"]
+    define_set = set(ast.get("defines", []))
 
     def current_scope_name() -> str:
         return ".".join(scope_names)
@@ -23,7 +52,7 @@ def analyze_semantics(ast: Dict[str, Any]) -> Dict[str, Any]:
 
     def declare(name: str, sym_type: str, kind: str, line: int, initialized: bool = False) -> Dict[str, Any]:
         top = scope_stack[-1]
-        if name in top:
+        if name in top and top[name]["kind"] != "prototype":
             diagnostics.append({
                 "stage": "semantic",
                 "message": f"Redeclaration of '{name}' in scope '{current_scope_name()}'",
@@ -73,11 +102,14 @@ def analyze_semantics(ast: Dict[str, Any]) -> Dict[str, Any]:
         nt = node.get("nodeType")
 
         if nt == "Identifier":
-            sym = lookup(node["name"])
+            name = node["name"]
+            if name in BUILTIN_CONSTANTS or name in define_set:
+                return
+            sym = lookup(name)
             if not sym:
                 diagnostics.append({
                     "stage": "semantic",
-                    "message": f"Undeclared identifier '{node['name']}'",
+                    "message": f"Undeclared identifier '{name}'",
                     "line": node.get("line", 0),
                     "column": 1,
                     "severity": "error"
@@ -88,31 +120,29 @@ def analyze_semantics(ast: Dict[str, Any]) -> Dict[str, Any]:
                     sym["initialized"] = True
                 else:
                     sym["reads"] += 1
-                    if not sym["initialized"] and sym["kind"] == "variable":
-                        diagnostics.append({
-                            "stage": "semantic",
-                            "message": f"Variable '{node['name']}' may be used uninitialized",
-                            "line": node.get("line", 0),
-                            "column": 1,
-                            "severity": "warning"
-                        })
 
         elif nt == "ArrayAccess":
-            sym = lookup(node["name"])
-            if not sym:
-                diagnostics.append({
-                    "stage": "semantic",
-                    "message": f"Undeclared array '{node['name']}'",
-                    "line": node.get("line", 0),
-                    "column": 1,
-                    "severity": "error"
-                })
-            else:
-                if is_write_target:
-                    sym["writes"] += 1
+            if node.get("name"):
+                sym = lookup(node["name"])
+                if not sym:
+                    diagnostics.append({
+                        "stage": "semantic",
+                        "message": f"Undeclared array '{node['name']}'",
+                        "line": node.get("line", 0),
+                        "column": 1,
+                        "severity": "error"
+                    })
                 else:
-                    sym["reads"] += 1
+                    if is_write_target:
+                        sym["writes"] += 1
+                    else:
+                        sym["reads"] += 1
+            elif node.get("target"):
+                visit_expr(node["target"], is_write_target)
             visit_expr(node.get("index"), False)
+
+        elif nt == "MemberAccess":
+            visit_expr(node.get("object"), is_write_target)
 
         elif nt == "BinaryExpr":
             visit_expr(node.get("left"), False)
@@ -129,8 +159,29 @@ def analyze_semantics(ast: Dict[str, Any]) -> Dict[str, Any]:
                     })
 
         elif nt == "UnaryExpr":
-            is_mut = node.get("operator") in ("++", "--")
-            visit_expr(node.get("operand"), is_mut)
+            op = node.get("operator")
+            if op == "&":
+                visit_expr(node.get("operand"), True)
+                visit_expr(node.get("operand"), False)
+            else:
+                is_mut = op in ("++", "--")
+                visit_expr(node.get("operand"), is_mut)
+
+        elif nt == "TernaryExpr":
+            visit_expr(node.get("condition"), False)
+            visit_expr(node.get("thenExpr"), False)
+            visit_expr(node.get("elseExpr"), False)
+
+        elif nt == "CastExpr":
+            visit_expr(node.get("operand"), False)
+
+        elif nt == "SizeofExpr":
+            if node.get("operand"):
+                visit_expr(node.get("operand"), False)
+
+        elif nt == "CommaExpr":
+            for e in node.get("expressions", []):
+                visit_expr(e, False)
 
         elif nt == "AssignExpr":
             visit_expr(node.get("value"), False)
@@ -141,7 +192,7 @@ def analyze_semantics(ast: Dict[str, Any]) -> Dict[str, Any]:
             sym = lookup(callee)
             if sym:
                 sym["reads"] += 1
-            elif callee not in BUILTIN_FUNCTIONS:
+            elif callee not in BUILTIN_FUNCTIONS and callee not in define_set:
                 diagnostics.append({
                     "stage": "semantic",
                     "message": f"Call to implicitly declared function '{callee}'",
@@ -185,7 +236,7 @@ def analyze_semantics(ast: Dict[str, Any]) -> Dict[str, Any]:
                 node["varType"],
                 "variable",
                 node.get("line", 0),
-                initialized=node.get("init") is not None
+                initialized=node.get("init") is not None or node.get("arraySize") is not None
             )
 
         elif nt == "AssignStmt":
@@ -211,7 +262,7 @@ def analyze_semantics(ast: Dict[str, Any]) -> Dict[str, Any]:
             if node.get("elseBranch"):
                 visit_stmt(node["elseBranch"])
 
-        elif nt == "WhileStmt":
+        elif nt in ("WhileStmt", "DoWhileStmt"):
             visit_expr(node.get("condition"), False)
             visit_stmt(node["body"])
 
@@ -219,7 +270,12 @@ def analyze_semantics(ast: Dict[str, Any]) -> Dict[str, Any]:
             scope_stack.append({})
             scope_names.append(f"for@{node.get('line', 0)}")
             if node.get("init"):
-                visit_stmt(node["init"])
+                init_node = node["init"]
+                if init_node.get("nodeType") == "Block":
+                    for s in init_node.get("statements", []):
+                        visit_stmt(s)
+                else:
+                    visit_stmt(init_node)
             if node.get("condition"):
                 visit_expr(node["condition"], False)
             if node.get("update"):
@@ -228,17 +284,43 @@ def analyze_semantics(ast: Dict[str, Any]) -> Dict[str, Any]:
             scope_stack.pop()
             scope_names.pop()
 
+        elif nt == "SwitchStmt":
+            visit_expr(node.get("condition"), False)
+            for c in node.get("cases", []):
+                if c.get("value") is not None:
+                    visit_expr(c["value"], False)
+                for s in c.get("statements", []):
+                    visit_stmt(s)
+
+        elif nt == "EnumDecl":
+            for c in node.get("constants", []):
+                if c.get("value") is not None:
+                    visit_expr(c["value"], False)
+                declare(c["name"], "int", "enum", c.get("line", node.get("line", 0)), True)
+
         elif nt == "ExprStmt":
             visit_expr(node.get("expression"), False)
 
-    # Program pass
+    # First register top-level functions, prototypes, and enum constants
+    for decl in ast.get("declarations", []):
+        if decl["nodeType"] == "FunctionProto":
+            if not lookup(decl["name"]):
+                declare(decl["name"], decl["returnType"], "prototype", decl.get("line", 0), True)
+        elif decl["nodeType"] == "FunctionDecl":
+            declare(decl["name"], decl["returnType"], "function", decl.get("line", 0), True)
+        elif decl["nodeType"] == "EnumDecl":
+            visit_stmt(decl)
+        elif decl["nodeType"] == "TypedefDecl":
+            for ec in decl.get("enumConstants", []):
+                declare(ec, "int", "enum", decl.get("line", 0), True)
+
     for decl in ast.get("declarations", []):
         if decl["nodeType"] == "FunctionDecl":
-            declare(decl["name"], decl["returnType"], "function", decl.get("line", 0), True)
             scope_stack.append({})
             scope_names.append(decl["name"])
             for p in decl.get("params", []):
-                declare(p["name"], p["varType"], "parameter", p.get("line", 0), True)
+                if p.get("name"):
+                    declare(p["name"], p["varType"], "parameter", p.get("line", 0), True)
             body = decl.get("body", {})
             returned = False
             for stmt in body.get("statements", []):
@@ -258,7 +340,6 @@ def analyze_semantics(ast: Dict[str, Any]) -> Dict[str, Any]:
         elif decl["nodeType"] == "VarDecl":
             visit_stmt(decl)
 
-    # Unused variable warnings
     for sym in symbols:
         if sym["kind"] == "variable" and sym["reads"] == 0:
             diagnostics.append({

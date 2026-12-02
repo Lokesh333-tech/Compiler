@@ -156,7 +156,7 @@ export default function SettingsView({
         <ul className="text-xs text-slate-400 space-y-1.5 list-disc list-inside">
           <li>User C programs are statically checked for restricted system headers and process-spawning APIs prior to compilation.</li>
           <li>Compiled binaries execute in isolated temporary directories with strict CPU (2s), address space (128 MB), and file size (1 MB) rlimits.</li>
-          <li>AI recommendations combine deterministic AST/IR feature analysis with server-side Gemini 4 Hydrogen when configured in environment secrets.</li>
+          <li>AI recommendations combine deterministic AST/IR feature analysis with server-side Gemini 4 Hydrogen when a server API key is configured.</li>
         </ul>
       </div>
     </div>

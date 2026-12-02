@@ -79,6 +79,16 @@ def _eval_binary(op: str, lval: Any, rval: Any) -> Optional[Tuple[Any, str]]:
             res = 1 if (lval and rval) else 0
         elif op == "||":
             res = 1 if (lval or rval) else 0
+        elif op == "&" and isinstance(lval, int) and isinstance(rval, int):
+            res = lval & rval
+        elif op == "|" and isinstance(lval, int) and isinstance(rval, int):
+            res = lval | rval
+        elif op == "^" and isinstance(lval, int) and isinstance(rval, int):
+            res = lval ^ rval
+        elif op == "<<" and isinstance(lval, int) and isinstance(rval, int) and 0 <= rval < 64:
+            res = lval << rval
+        elif op == ">>" and isinstance(lval, int) and isinstance(rval, int) and 0 <= rval < 64:
+            res = lval >> rval
         else:
             return None
         ltype = "float" if isinstance(res, float) else "int"
@@ -111,11 +121,11 @@ def _collect_modified_vars(node: Any, out: Optional[Set[str]] = None) -> Set[str
         nt = node.get("nodeType")
         if nt in ("AssignStmt", "AssignExpr"):
             tgt = node.get("target", {})
-            if tgt.get("nodeType") in ("Identifier", "ArrayAccess"):
+            if tgt.get("nodeType") in ("Identifier", "ArrayAccess") and tgt.get("name"):
                 out.add(tgt["name"])
         elif nt == "UnaryExpr" and node.get("operator") in ("++", "--"):
             opd = node.get("operand", {})
-            if opd.get("nodeType") in ("Identifier", "ArrayAccess"):
+            if opd.get("nodeType") in ("Identifier", "ArrayAccess") and opd.get("name"):
                 out.add(opd["name"])
         elif nt == "VarDecl":
             out.add(node["name"])
@@ -181,6 +191,14 @@ def _fold_expr(node: Optional[Dict[str, Any]], changes: List[Tuple[str, str]]) -
         node["arguments"] = [_fold_expr(a, changes) for a in node.get("arguments", [])]
     elif nt == "ArrayAccess":
         node["index"] = _fold_expr(node["index"], changes)
+    elif nt == "TernaryExpr":
+        node["condition"] = _fold_expr(node["condition"], changes)
+        node["thenExpr"] = _fold_expr(node["thenExpr"], changes)
+        node["elseExpr"] = _fold_expr(node["elseExpr"], changes)
+    elif nt == "CastExpr":
+        node["operand"] = _fold_expr(node["operand"], changes)
+    elif nt == "CommaExpr":
+        node["expressions"] = [_fold_expr(e, changes) for e in node.get("expressions", [])]
     return node
 
 
@@ -206,7 +224,7 @@ def _apply_constant_folding(ast: Dict[str, Any]) -> Dict[str, Any]:
             visit_stmt(stmt["thenBranch"])
             if stmt.get("elseBranch"):
                 visit_stmt(stmt["elseBranch"])
-        elif nt == "WhileStmt":
+        elif nt in ("WhileStmt", "DoWhileStmt"):
             stmt["condition"] = _fold_expr(stmt["condition"], changes)
             visit_stmt(stmt["body"])
         elif nt == "ForStmt":
@@ -215,6 +233,11 @@ def _apply_constant_folding(ast: Dict[str, Any]) -> Dict[str, Any]:
             if stmt.get("condition"):
                 stmt["condition"] = _fold_expr(stmt["condition"], changes)
             visit_stmt(stmt["body"])
+        elif nt == "SwitchStmt":
+            stmt["condition"] = _fold_expr(stmt["condition"], changes)
+            for c in stmt.get("cases", []):
+                for s in c.get("statements", []):
+                    visit_stmt(s)
         elif nt == "ExprStmt":
             stmt["expression"] = _fold_expr(stmt["expression"], changes)
 
@@ -236,6 +259,23 @@ def _apply_constant_folding(ast: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _collect_address_taken(node: Any, out: Optional[Set[str]] = None) -> Set[str]:
+    if out is None:
+        out = set()
+    if isinstance(node, dict):
+        if node.get("nodeType") == "UnaryExpr" and node.get("operator") == "&":
+            opd = node.get("operand", {})
+            if opd.get("nodeType") == "Identifier":
+                out.add(opd["name"])
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                _collect_address_taken(v, out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_address_taken(item, out)
+    return out
+
+
 def _apply_constant_propagation(ast: Dict[str, Any]) -> Dict[str, Any]:
     changes: List[Tuple[str, str]] = []
 
@@ -251,22 +291,30 @@ def _apply_constant_propagation(ast: Dict[str, Any]) -> Dict[str, Any]:
         if nt == "BinaryExpr":
             node["left"] = subst_expr(node["left"], env)
             node["right"] = subst_expr(node["right"], env)
-        elif nt == "UnaryExpr" and node.get("operator") not in ("++", "--"):
+        elif nt == "UnaryExpr" and node.get("operator") not in ("++", "--", "&"):
             node["operand"] = subst_expr(node["operand"], env)
+        elif nt == "TernaryExpr":
+            node["condition"] = subst_expr(node["condition"], env)
+            node["thenExpr"] = subst_expr(node["thenExpr"], env)
+            node["elseExpr"] = subst_expr(node["elseExpr"], env)
+        elif nt == "CastExpr":
+            node["operand"] = subst_expr(node["operand"], env)
+        elif nt == "CommaExpr":
+            node["expressions"] = [subst_expr(e, env) for e in node.get("expressions", [])]
         elif nt == "CallExpr":
             node["arguments"] = [subst_expr(a, env) for a in node.get("arguments", [])]
         elif nt == "ArrayAccess":
             node["index"] = subst_expr(node["index"], env)
         return node
 
-    def propagate_block(stmts: List[Dict[str, Any]], env: Dict[str, Dict[str, Any]]) -> None:
+    def propagate_block(stmts: List[Dict[str, Any]], env: Dict[str, Dict[str, Any]], aliased: Set[str]) -> None:
         for stmt in stmts:
             nt = stmt.get("nodeType")
             if nt == "VarDecl":
                 if stmt.get("init") is not None:
                     stmt["init"] = subst_expr(stmt["init"], env)
                     stmt["init"] = _fold_expr(stmt["init"], [])
-                    if _is_num_lit(stmt["init"]):
+                    if _is_num_lit(stmt["init"]) and stmt["name"] not in aliased:
                         env[stmt["name"]] = copy.deepcopy(stmt["init"])
                     else:
                         env.pop(stmt["name"], None)
@@ -277,7 +325,7 @@ def _apply_constant_propagation(ast: Dict[str, Any]) -> Dict[str, Any]:
                 stmt["value"] = _fold_expr(stmt["value"], [])
                 tgt = stmt.get("target", {})
                 if tgt.get("nodeType") == "Identifier":
-                    if stmt.get("operator") == "=" and _is_num_lit(stmt["value"]):
+                    if stmt.get("operator") == "=" and _is_num_lit(stmt["value"]) and tgt["name"] not in aliased:
                         env[tgt["name"]] = copy.deepcopy(stmt["value"])
                     else:
                         env.pop(tgt["name"], None)
@@ -286,7 +334,6 @@ def _apply_constant_propagation(ast: Dict[str, Any]) -> Dict[str, Any]:
                 stmt["value"] = _fold_expr(stmt["value"], [])
             elif nt == "ExprStmt":
                 stmt["expression"] = subst_expr(stmt["expression"], env)
-                # Invalidate variables mutated inside expressions
                 for mv in _collect_modified_vars(stmt["expression"]):
                     env.pop(mv, None)
             elif nt == "IfStmt":
@@ -295,28 +342,34 @@ def _apply_constant_propagation(ast: Dict[str, Any]) -> Dict[str, Any]:
                 modified = _collect_modified_vars(stmt)
                 for mv in modified:
                     env.pop(mv, None)
-            elif nt in ("WhileStmt", "ForStmt"):
+            elif nt in ("WhileStmt", "DoWhileStmt", "ForStmt"):
                 modified = _collect_modified_vars(stmt)
                 for mv in modified:
                     env.pop(mv, None)
-                # Propagate read-only constants inside loop body
                 inner_env = dict(env)
                 if nt == "ForStmt":
                     if stmt.get("condition"):
                         stmt["condition"] = subst_expr(stmt["condition"], inner_env)
                     if stmt.get("body", {}).get("nodeType") == "Block":
-                        propagate_block(stmt["body"]["statements"], inner_env)
-                elif nt == "WhileStmt":
+                        propagate_block(stmt["body"]["statements"], inner_env, aliased)
+                elif nt in ("WhileStmt", "DoWhileStmt"):
                     stmt["condition"] = subst_expr(stmt["condition"], inner_env)
                     if stmt.get("body", {}).get("nodeType") == "Block":
-                        propagate_block(stmt["body"]["statements"], inner_env)
+                        propagate_block(stmt["body"]["statements"], inner_env, aliased)
+            elif nt == "SwitchStmt":
+                stmt["condition"] = subst_expr(stmt["condition"], env)
+                for mv in _collect_modified_vars(stmt):
+                    env.pop(mv, None)
+            elif nt in ("LabelStmt", "GotoStmt"):
+                env.clear()
             elif nt == "Block":
-                propagate_block(stmt.get("statements", []), dict(env))
+                propagate_block(stmt.get("statements", []), dict(env), aliased)
 
     for decl in ast.get("declarations", []):
         if decl["nodeType"] == "FunctionDecl":
             env: Dict[str, Dict[str, Any]] = {}
-            propagate_block(decl["body"].get("statements", []), env)
+            aliased = _collect_address_taken(decl["body"])
+            propagate_block(decl["body"].get("statements", []), env, aliased)
 
     return {
         "applied": len(changes) > 0,
@@ -332,8 +385,40 @@ def _apply_constant_propagation(ast: Dict[str, Any]) -> Dict[str, Any]:
 
 def _apply_dead_code_elimination(ast: Dict[str, Any]) -> Dict[str, Any]:
     removed_snippets: List[str] = []
+    global_vars: Set[str] = {
+        d["name"] for d in ast.get("declarations", []) if d.get("nodeType") == "VarDecl"
+    }
 
-    def dce_block(block: Dict[str, Any], return_names: Set[str]) -> None:
+    def reads_in_stmts(stmt_list: Any) -> Set[str]:
+        read_vars: Set[str] = set()
+
+        def visit_read(node: Any) -> None:
+            if isinstance(node, dict):
+                nt_inner = node.get("nodeType")
+                if nt_inner == "VarDecl":
+                    if node.get("init") is not None:
+                        visit_read(node["init"])
+                    return
+                if nt_inner in ("AssignStmt", "AssignExpr"):
+                    visit_read(node.get("value"))
+                    tgt = node.get("target", {})
+                    if tgt.get("nodeType") != "Identifier":
+                        visit_read(tgt)
+                    return
+                if nt_inner == "Identifier":
+                    read_vars.add(node["name"])
+                    return
+                for v in node.values():
+                    if isinstance(v, (dict, list)):
+                        visit_read(v)
+            elif isinstance(node, list):
+                for item in node:
+                    visit_read(item)
+
+        visit_read(stmt_list)
+        return read_vars
+
+    def dce_block(block: Dict[str, Any], live_out: Set[str]) -> None:
         stmts = block.get("statements", [])
         # 1. Remove unreachable statements after return and eliminate false if(0) branches
         cleaned: List[Dict[str, Any]] = []
@@ -361,61 +446,36 @@ def _apply_dead_code_elimination(ast: Dict[str, Any]) -> Dict[str, Any]:
                         else:
                             cleaned.append(stmt["thenBranch"])
                         continue
-                else:
-                    if stmt["thenBranch"].get("nodeType") == "Block":
-                        dce_block(stmt["thenBranch"], return_names)
-                    if stmt.get("elseBranch") and stmt["elseBranch"].get("nodeType") == "Block":
-                        dce_block(stmt["elseBranch"], return_names)
-            elif nt in ("WhileStmt", "ForStmt"):
+            elif nt == "WhileStmt":
                 cond = stmt.get("condition")
-                if nt == "WhileStmt" and _is_num_lit(cond) and cond["value"] == 0:
+                if _is_num_lit(cond) and cond["value"] == 0:
                     removed_snippets.append("while (0) { ... }")
                     continue
-                if stmt.get("body", {}).get("nodeType") == "Block":
-                    dce_block(stmt["body"], return_names)
-            elif nt == "Block":
-                dce_block(stmt, return_names)
 
             cleaned.append(stmt)
             if nt == "ReturnStmt":
                 reached_return = True
 
-        # 2. Compute variables read anywhere in remaining statements (excluding pure LHS assignment targets)
-        def reads_in_stmts(stmt_list: List[Dict[str, Any]]) -> Set[str]:
-            read_vars: Set[str] = set()
+        # 2. Recurse into nested blocks with outer live variables preserved
+        child_live = live_out | reads_in_stmts(cleaned)
+        for stmt in cleaned:
+            nt = stmt.get("nodeType")
+            if nt == "IfStmt":
+                if stmt["thenBranch"].get("nodeType") == "Block":
+                    dce_block(stmt["thenBranch"], child_live)
+                if stmt.get("elseBranch") and stmt["elseBranch"].get("nodeType") == "Block":
+                    dce_block(stmt["elseBranch"], child_live)
+            elif nt in ("WhileStmt", "DoWhileStmt", "ForStmt"):
+                if stmt.get("body", {}).get("nodeType") == "Block":
+                    dce_block(stmt["body"], child_live)
+            elif nt == "Block":
+                dce_block(stmt, child_live)
 
-            def visit_read(node: Any) -> None:
-                if isinstance(node, dict):
-                    nt_inner = node.get("nodeType")
-                    if nt_inner == "VarDecl":
-                        if node.get("init") is not None:
-                            visit_read(node["init"])
-                        return
-                    if nt_inner in ("AssignStmt", "AssignExpr"):
-                        visit_read(node.get("value"))
-                        tgt = node.get("target", {})
-                        if tgt.get("nodeType") == "ArrayAccess":
-                            read_vars.add(tgt["name"])
-                            visit_read(tgt.get("index"))
-                        return
-                    if nt_inner == "Identifier":
-                        read_vars.add(node["name"])
-                        return
-                    for v in node.values():
-                        if isinstance(v, (dict, list)):
-                            visit_read(v)
-                elif isinstance(node, list):
-                    for item in node:
-                        visit_read(item)
-
-            visit_read(stmt_list)
-            return read_vars
-
-        # Iteratively prune unused local declarations/assignments with no side effects
+        # 3. Iteratively prune unused local declarations/assignments with no side effects
         changed = True
         while changed:
             changed = False
-            used = reads_in_stmts(cleaned) | return_names
+            used = reads_in_stmts(cleaned) | live_out
             next_cleaned: List[Dict[str, Any]] = []
             for stmt in cleaned:
                 nt = stmt.get("nodeType")
@@ -438,7 +498,7 @@ def _apply_dead_code_elimination(ast: Dict[str, Any]) -> Dict[str, Any]:
 
     for decl in ast.get("declarations", []):
         if decl["nodeType"] == "FunctionDecl":
-            dce_block(decl["body"], set())
+            dce_block(decl["body"], set(global_vars))
 
     return {
         "applied": len(removed_snippets) > 0,
@@ -515,7 +575,7 @@ def _apply_cse(ast: Dict[str, Any]) -> Dict[str, Any]:
                 stmt["expression"] = replace_subexpr(stmt["expression"], None)
                 for mv in _collect_modified_vars(stmt["expression"]):
                     invalidate(mv)
-            elif nt in ("IfStmt", "WhileStmt", "ForStmt"):
+            elif nt in ("IfStmt", "WhileStmt", "DoWhileStmt", "ForStmt", "SwitchStmt"):
                 for mv in _collect_modified_vars(stmt):
                     invalidate(mv)
                 if nt == "IfStmt":
@@ -523,7 +583,7 @@ def _apply_cse(ast: Dict[str, Any]) -> Dict[str, Any]:
                         cse_block(stmt["thenBranch"])
                     if stmt.get("elseBranch") and stmt["elseBranch"].get("nodeType") == "Block":
                         cse_block(stmt["elseBranch"])
-                elif nt in ("WhileStmt", "ForStmt"):
+                elif nt in ("WhileStmt", "DoWhileStmt", "ForStmt"):
                     if stmt.get("body", {}).get("nodeType") == "Block":
                         cse_block(stmt["body"])
             new_stmts.append(stmt)
@@ -674,7 +734,17 @@ def optimize_program(
                 "explanation": "Pass was not selected for this optimization run.",
             })
 
-    optimized_code = ast_to_c(working_ast)
+    meta_lang = working_ast.get("_meta_lang", "c")
+    if meta_lang in ("cpp", "java"):
+        from multi_lang import _render_optimized_cpp_or_java
+        optimized_code = _render_optimized_cpp_or_java(
+            working_ast,
+            meta_lang,
+            working_ast.get("_meta_headers", []),
+            working_ast.get("_meta_class"),
+        )
+    else:
+        optimized_code = ast_to_c(working_ast)
     optimized_ir = generate_ir(working_ast)
 
     # Compute IR instruction reduction

@@ -8,7 +8,8 @@ import sqlite3
 import time
 from typing import Any, Dict, List, Optional
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "optiforge.db")
+DB_PATH = os.environ.get("OPTIFORGE_DB_PATH") or os.path.join(os.path.dirname(__file__), "optiforge.db")
+os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 
 SAMPLE_PROGRAMS = [
     {

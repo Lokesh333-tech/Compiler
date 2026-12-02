@@ -99,7 +99,7 @@ class IRGenerator:
             if op == "=":
                 self.emit("ASSIGN", dest=target, arg1=rhs, text=f"{target} = {rhs}", line=line)
             else:
-                base_op = op[0]
+                base_op = op[:-1]
                 t = self.new_temp()
                 self.emit(base_op, dest=t, arg1=target, arg2=rhs, text=f"{t} = {target} {base_op} {rhs}", line=line)
                 self.emit("ASSIGN", dest=target, arg1=t, text=f"{target} = {t}", line=line)
@@ -148,6 +148,35 @@ class IRGenerator:
             self.current_block = end_lbl
             self.emit("LABEL", dest=end_lbl, text=f"{end_lbl}:", line=line)
 
+        elif nt == "DoWhileStmt":
+            body_lbl = self.new_label("L_DO_")
+            self.current_block = body_lbl
+            self.emit("LABEL", dest=body_lbl, text=f"{body_lbl}:", line=line)
+            self.gen_stmt(node["body"])
+            cond = self.gen_expr(node["condition"])
+            self.emit("JNZ", arg1=cond, dest=body_lbl, text=f"ifTrue {cond} goto {body_lbl}", line=line)
+
+        elif nt == "SwitchStmt":
+            cond = self.gen_expr(node["condition"])
+            end_lbl = self.new_label("L_ENDSWITCH_")
+            for c in node.get("cases", []):
+                if c.get("value") is not None:
+                    cval = self.gen_expr(c["value"])
+                    lbl = self.new_label("L_CASE_")
+                    t = self.new_temp()
+                    self.emit("==", dest=t, arg1=cond, arg2=cval, text=f"{t} = {cond} == {cval}", line=c.get("line", line))
+                    self.emit("JNZ", arg1=t, dest=lbl, text=f"ifTrue {t} goto {lbl}", line=c.get("line", line))
+                    self.current_block = lbl
+                    self.emit("LABEL", dest=lbl, text=f"{lbl}:", line=c.get("line", line))
+                else:
+                    lbl = self.new_label("L_DEFAULT_")
+                    self.current_block = lbl
+                    self.emit("LABEL", dest=lbl, text=f"{lbl}:", line=c.get("line", line))
+                for s in c.get("statements", []):
+                    self.gen_stmt(s)
+            self.current_block = end_lbl
+            self.emit("LABEL", dest=end_lbl, text=f"{end_lbl}:", line=line)
+
         elif nt == "ForStmt":
             if node.get("init"):
                 self.gen_stmt(node["init"])
@@ -171,7 +200,10 @@ class IRGenerator:
             return str(node["name"])
         if node.get("nodeType") == "ArrayAccess":
             idx = self.gen_expr(node["index"])
-            return f"{node['name']}[{idx}]"
+            base = str(node["name"]) if node.get("name") else self.gen_expr(node.get("target"))
+            return f"{base}[{idx}]"
+        if node.get("nodeType") == "MemberAccess":
+            return f"{self.gen_expr(node['object'])}{node['operator']}{node['member']}"
         return "tmp"
 
     def gen_expr(self, node: Optional[Dict[str, Any]]) -> str:
@@ -186,9 +218,37 @@ class IRGenerator:
             return str(node["name"])
         if nt == "ArrayAccess":
             idx = self.gen_expr(node["index"])
+            base = str(node["name"]) if node.get("name") else self.gen_expr(node.get("target"))
             t = self.new_temp()
-            self.emit("LOAD_IDX", dest=t, arg1=node["name"], arg2=idx, text=f"{t} = {node['name']}[{idx}]", line=line)
+            self.emit("LOAD_IDX", dest=t, arg1=base, arg2=idx, text=f"{t} = {base}[{idx}]", line=line)
             return t
+        if nt == "MemberAccess":
+            obj = self.gen_expr(node["object"])
+            t = self.new_temp()
+            self.emit("LOAD_MEM", dest=t, arg1=obj, arg2=node["member"], text=f"{t} = {obj}{node['operator']}{node['member']}", line=line)
+            return t
+        if nt == "TernaryExpr":
+            cond = self.gen_expr(node["condition"])
+            t = self.new_temp()
+            then_v = self.gen_expr(node["thenExpr"])
+            else_v = self.gen_expr(node["elseExpr"])
+            self.emit("SELECT", dest=t, arg1=cond, arg2=f"{then_v}:{else_v}", text=f"{t} = {cond} ? {then_v} : {else_v}", line=line)
+            return t
+        if nt == "CastExpr":
+            val = self.gen_expr(node["operand"])
+            t = self.new_temp()
+            self.emit("CAST", dest=t, arg1=node["targetType"], arg2=val, text=f"{t} = ({node['targetType']}){val}", line=line)
+            return t
+        if nt == "SizeofExpr":
+            arg = node["targetType"] if node.get("targetType") else self.gen_expr(node.get("operand"))
+            t = self.new_temp()
+            self.emit("SIZEOF", dest=t, arg1=arg, text=f"{t} = sizeof({arg})", line=line)
+            return t
+        if nt == "CommaExpr":
+            last = "0"
+            for e in node.get("expressions", []):
+                last = self.gen_expr(e)
+            return last
         if nt == "BinaryExpr":
             l = self.gen_expr(node["left"])
             r = self.gen_expr(node["right"])

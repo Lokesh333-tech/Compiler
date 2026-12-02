@@ -40,11 +40,11 @@ def _inspect_program(ast: Dict[str, Any], symbols: List[Dict[str, Any]], ir: Dic
             nt = node.get("nodeType")
             if nt in ("AssignStmt", "AssignExpr"):
                 tgt = node.get("target", {})
-                if tgt.get("nodeType") == "Identifier":
+                if tgt.get("nodeType") == "Identifier" and tgt.get("name"):
                     out.add(tgt["name"])
             elif nt == "UnaryExpr" and node.get("operator") in ("++", "--"):
                 opd = node.get("operand", {})
-                if opd.get("nodeType") == "Identifier":
+                if opd.get("nodeType") == "Identifier" and opd.get("name"):
                     out.add(opd["name"])
             elif nt == "VarDecl":
                 out.add(node["name"])
@@ -74,6 +74,12 @@ def _inspect_program(ast: Dict[str, Any], symbols: List[Dict[str, Any]], ir: Dic
             scan_expr(node.get("left"), loop_mod)
             scan_expr(node.get("right"), loop_mod)
         elif nt == "UnaryExpr":
+            scan_expr(node.get("operand"), loop_mod)
+        elif nt == "TernaryExpr":
+            scan_expr(node.get("condition"), loop_mod)
+            scan_expr(node.get("thenExpr"), loop_mod)
+            scan_expr(node.get("elseExpr"), loop_mod)
+        elif nt == "CastExpr":
             scan_expr(node.get("operand"), loop_mod)
         elif nt == "CallExpr":
             for a in node.get("arguments", []):
@@ -109,11 +115,16 @@ def _inspect_program(ast: Dict[str, Any], symbols: List[Dict[str, Any]], ir: Dic
             scan_stmt(stmt["thenBranch"], loop_mod)
             if stmt.get("elseBranch"):
                 scan_stmt(stmt["elseBranch"], loop_mod)
-        elif nt in ("ForStmt", "WhileStmt"):
+        elif nt in ("ForStmt", "WhileStmt", "DoWhileStmt"):
             loop_count += 1
             mod = collect_mod(stmt)
             if stmt.get("body"):
                 scan_stmt(stmt["body"], mod)
+        elif nt == "SwitchStmt":
+            scan_expr(stmt.get("condition"), loop_mod)
+            for c in stmt.get("cases", []):
+                for s in c.get("statements", []):
+                    scan_stmt(s, loop_mod)
         elif nt == "ExprStmt":
             scan_expr(stmt.get("expression"), loop_mod)
 
